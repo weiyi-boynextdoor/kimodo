@@ -39,6 +39,7 @@ import json
 import logging
 import os
 from functools import partial
+from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -124,30 +125,52 @@ class LLM2Vec(nn.Module):
         keys = ["pooling_mode", "max_length", "doc_max_length", "skip_instruction"]
         encoder_args = {key: kwargs.pop(key, None) for key in keys if kwargs.get(key) is not None}
 
+        mntp_repo = "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp"
+        hf_home = os.environ.get("HF_HOME")
+        local_llama = Path(hf_home).expanduser() / "hub" / "Meta-Llama-3-8B-Instruct" if hf_home else None
+        # This optional directory contains a manually downloaded Transformers model.
+        # Otherwise, leave model resolution (including the Hub cache) to Hugging Face.
+        use_local_llama = (
+            base_model_name_or_path == mntp_repo
+            and local_llama is not None
+            and (local_llama / "config.json").is_file()
+            and any(
+                path.is_file()
+                for pattern in ("model*.safetensors", "pytorch_model*.bin")
+                for path in local_llama.glob(pattern)
+            )
+        )
+
         tokenizer = AutoTokenizer.from_pretrained(base_model_name_or_path)
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.padding_side = "left"
 
-        config = AutoConfig.from_pretrained(base_model_name_or_path)
-        config_class_name = config.__class__.__name__
+        model_path = str(local_llama) if use_local_llama else base_model_name_or_path
+        config_kwargs = {"local_files_only": True} if use_local_llama else {}
+        config = AutoConfig.from_pretrained(model_path, **config_kwargs)
+        model_class = cls._get_model_class(config.__class__.__name__, enable_bidirectional=enable_bidirectional)
+        model_kwargs = {**kwargs, **config_kwargs}
+        model = model_class.from_pretrained(model_path, **model_kwargs)
 
-        model_class = cls._get_model_class(config_class_name, enable_bidirectional=enable_bidirectional)
-
-        model = model_class.from_pretrained(base_model_name_or_path, **kwargs)
-
-        if os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):
-            with open(f"{base_model_name_or_path}/config.json", "r") as fIn:
-                config_dict = json.load(fIn)
-            config = PretrainedConfig.from_dict(config_dict)
-            model.config._name_or_path = config._name_or_path
-
-        # For special case where config.json and adapter weights are in the same directory
-        if hasattr(model, "peft_config"):
-            model = PeftModel.from_pretrained(
-                model,
-                base_model_name_or_path,
-            )
+        if use_local_llama:
+            logger.info("Loaded Llama base model from %s", local_llama)
+            model = PeftModel.from_pretrained(model, mntp_repo)
             model = model.merge_and_unload()
+            # Preserve the model identity used by prepare_for_tokenization.
+            model.config._name_or_path = "meta-llama/Meta-Llama-3-8B-Instruct"
+        else:
+            if os.path.isdir(base_model_name_or_path):
+                config_path = os.path.join(base_model_name_or_path, "config.json")
+                if os.path.exists(config_path):
+                    with open(config_path, "r") as f:
+                        saved_config = json.load(f)
+                    config = PretrainedConfig.from_dict(saved_config)
+                    model.config._name_or_path = config._name_or_path
+
+            # For special case where config.json and adapter weights are in the same directory
+            if hasattr(model, "peft_config"):
+                model = PeftModel.from_pretrained(model, base_model_name_or_path)
+                model = model.merge_and_unload()
 
         if peft_model_name_or_path is not None:
             model = PeftModel.from_pretrained(
