@@ -1,0 +1,81 @@
+--- a/Engine/Plugins/Experimental/Animation/Kimodo/Content/Python/kimodo/kimodo_generate.py
++++ b/Engine/Plugins/Experimental/Animation/Kimodo/Content/Python/kimodo/kimodo_generate.py
+@@ -1654,4 +1654,12 @@
+     Returns None when the file is not cached, which makes the key incomplete and the cache unusable.
+     """
++    local = os.getenv("LOCAL_LLAMA_DIR", "").strip()
++    if local and repo_id == _GATED_TEXT_ENCODER_REPO:
++        digest = hashlib.sha256(os.path.realpath(local).encode("utf-8"))
++        for name in sorted(os.listdir(local)):
++            if name.endswith((".json", ".safetensors")):
++                stat = os.stat(os.path.join(local, name))
++                digest.update(f"{name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode("utf-8"))
++        return digest.hexdigest()
+     path = _cached_file_path(repo_id, filename)
+     if not path:
+@@ -3989,4 +3997,8 @@
+ def _cached_file_path(repo_id, filename):
+     """The local HF cache path of repo_id/filename, or None when it is not fully downloaded."""
++    local = os.getenv("LOCAL_LLAMA_DIR", "").strip()
++    if local and repo_id == _GATED_TEXT_ENCODER_REPO:
++        path = os.path.join(local, filename)
++        return path if os.path.isfile(path) else None
+     from huggingface_hub import try_to_load_from_cache
+     path = try_to_load_from_cache(repo_id=repo_id, filename=filename)
+@@ -4088,4 +4100,15 @@
+     without a restart.
+     """
++    if os.getenv("LOCAL_LLAMA_DIR", "").strip():
++        try:
++            for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
++                if not _cached_file_path(_GATED_TEXT_ENCODER_REPO, name):
++                    raise ValueError(f"Missing {name}")
++            if not _base_weights_cached(_GATED_TEXT_ENCODER_REPO):
++                raise ValueError("Missing Llama safetensors weights or shards")
++        except (OSError, ValueError, AttributeError, TypeError) as error:
++            return KIMODO_GENERATE_GENERIC_FAILURE, f"Invalid LOCAL_LLAMA_DIR: {error}"
++        return KIMODO_GENERATE_SUCCESS, ""
++
+     if not _needs_weight_download():
+         return KIMODO_GENERATE_SUCCESS, ""
+--- a/Engine/Plugins/Experimental/Animation/Kimodo/Content/Python/kimodo/kimodo/model/llm2vec/llm2vec.py
++++ b/Engine/Plugins/Experimental/Animation/Kimodo/Content/Python/kimodo/kimodo/model/llm2vec/llm2vec.py
+@@ -125,16 +125,26 @@
+         encoder_args = {key: kwargs.pop(key, None) for key in keys if kwargs.get(key) is not None}
+ 
+-        tokenizer = AutoTokenizer.from_pretrained(base_model_name_or_path)
++        local = os.getenv("LOCAL_LLAMA_DIR", "").strip()
++        use_local = bool(local) and base_model_name_or_path == (
++            "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp"
++        )
++        source = local if use_local else base_model_name_or_path
++        if use_local:
++            kwargs["local_files_only"] = True
++
++        tokenizer = AutoTokenizer.from_pretrained(source)
+         tokenizer.pad_token = tokenizer.eos_token
+         tokenizer.padding_side = "left"
+ 
+-        config = AutoConfig.from_pretrained(base_model_name_or_path)
++        config = AutoConfig.from_pretrained(source)
+         config_class_name = config.__class__.__name__
+ 
+         model_class = cls._get_model_class(config_class_name, enable_bidirectional=enable_bidirectional)
+ 
+-        model = model_class.from_pretrained(base_model_name_or_path, **kwargs)
+-
+-        if os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):
++        model = model_class.from_pretrained(source, **kwargs)
++        if use_local:
++            model.config._name_or_path = "meta-llama/Meta-Llama-3-8B-Instruct"
++
++        elif os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):
+             with open(f"{base_model_name_or_path}/config.json", "r") as fIn:
+                 config_dict = json.load(fIn)
+@@ -143,5 +153,5 @@
+ 
+         # For special case where config.json and adapter weights are in the same directory
+-        if hasattr(model, "peft_config"):
++        if use_local or hasattr(model, "peft_config"):
+             model = PeftModel.from_pretrained(
+                 model,
