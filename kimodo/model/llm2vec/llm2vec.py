@@ -123,26 +123,35 @@ class LLM2Vec(nn.Module):
         # pop out encoder args
         keys = ["pooling_mode", "max_length", "doc_max_length", "skip_instruction"]
         encoder_args = {key: kwargs.pop(key, None) for key in keys if kwargs.get(key) is not None}
+        # try local text encoder
+        local = os.getenv("LOCAL_LLAMA_DIR", "").strip()
+        use_local = bool(local) and base_model_name_or_path == (
+            "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp"
+        )
+        source = local if use_local else base_model_name_or_path
+        if use_local:
+            kwargs["local_files_only"] = True
 
-        tokenizer = AutoTokenizer.from_pretrained(base_model_name_or_path)
+        tokenizer = AutoTokenizer.from_pretrained(source)
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.padding_side = "left"
 
-        config = AutoConfig.from_pretrained(base_model_name_or_path)
+        config = AutoConfig.from_pretrained(source)
         config_class_name = config.__class__.__name__
 
         model_class = cls._get_model_class(config_class_name, enable_bidirectional=enable_bidirectional)
+        model = model_class.from_pretrained(source, **kwargs)
+        if use_local:
+            model.config._name_or_path = "meta-llama/Meta-Llama-3-8B-Instruct"
 
-        model = model_class.from_pretrained(base_model_name_or_path, **kwargs)
-
-        if os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):
+        elif os.path.isdir(base_model_name_or_path) and os.path.exists(f"{base_model_name_or_path}/config.json"):        
             with open(f"{base_model_name_or_path}/config.json", "r") as fIn:
                 config_dict = json.load(fIn)
             config = PretrainedConfig.from_dict(config_dict)
             model.config._name_or_path = config._name_or_path
 
         # For special case where config.json and adapter weights are in the same directory
-        if hasattr(model, "peft_config"):
+        if use_local or hasattr(model, "peft_config"):
             model = PeftModel.from_pretrained(
                 model,
                 base_model_name_or_path,
